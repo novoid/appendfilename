@@ -301,7 +301,8 @@ def handle_file(filename, text, dryrun):
         num_errors += 1
         return num_errors, False
 
-    components = re.match(FILE_WITH_EXTENSION_REGEX, os.path.basename(filename))
+    basename = os.path.basename(filename)
+    components = re.match(FILE_WITH_EXTENSION_REGEX, basename)
     if components:
         old_basename = components.group(FILE_WITH_EXTENSION_BASENAME_INDEX)
         tags_with_extension = components.group(FILE_WITH_EXTENSION_TAGS_AND_EXT_INDEX)
@@ -317,7 +318,7 @@ def handle_file(filename, text, dryrun):
                           str(old_basename) + DEBUG_SEPARATOR + str(tags_with_extension))
             new_filename = os.path.join(os.path.dirname(filename), text + separator() + old_basename + tags_with_extension)
         elif options.smartprepend:
-            match = re.match(WITHTIME_AND_SECONDS_PATTERN, filename)
+            match = re.match(WITHTIME_AND_SECONDS_PATTERN, basename)
             logging.debug('options.smartprepend is set with ' + DEBUG_SEPARATOR + str(os.path.dirname(filename)) + DEBUG_SEPARATOR +
                           str(text) + DEBUG_SEPARATOR + str(separator()) + DEBUG_SEPARATOR + str(old_basename) + DEBUG_SEPARATOR + str(tags_with_extension))
             logging.debug('options.smartprepend is set with ' + DEBUG_SEPARATOR + str(type(os.path.dirname(filename))) + DEBUG_SEPARATOR +
