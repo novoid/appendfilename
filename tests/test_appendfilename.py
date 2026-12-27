@@ -44,6 +44,7 @@ import re
 import os
 import shlex
 import subprocess
+import sys
 
 from itertools import product
 
@@ -308,3 +309,23 @@ def test_smart_prepend(arg1, arg2, arg3):
     # check if the IS can process the new file / space cleaning
     os.remove(new_filename)
     assert os.path.isfile(new_filename) is False
+
+
+@pytest.mark.smart_prepend
+@pytest.mark.parametrize("absolute", [True, False], ids=["absolute", "relative"])
+def test_smart_prepend_with_directory(tmp_path, absolute):
+    """Keep the date first when the argument includes a directory (#16)."""
+    folder = tmp_path / "subfolder"
+    folder.mkdir()
+    source = folder / "2023-02-14 file.txt"
+    source.touch()
+    argument = source if absolute else source.relative_to(tmp_path)
+
+    subprocess.run(
+        [sys.executable, os.path.abspath(PROGRAM), "--smart-prepend",
+         "-t", "beginning", argument],
+        cwd=tmp_path, check=True,
+    )
+
+    assert (folder / "2023-02-14 beginning file.txt").is_file()
+    assert not source.exists()
