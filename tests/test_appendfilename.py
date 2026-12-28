@@ -42,6 +42,7 @@ Equally keep in mind you can constrain pytest tests.  Labels assigned are
 
 import re
 import os
+import runpy
 import shlex
 import subprocess
 import sys
@@ -329,3 +330,133 @@ def test_smart_prepend_with_directory(tmp_path, absolute):
 
     assert (folder / "2023-02-14 beginning file.txt").is_file()
     assert not source.exists()
+
+
+@pytest.fixture
+def link_chain(tmp_path):
+    """Create the two nested tag directories from issue #11."""
+    paths = [tmp_path / folder / "foo -- tag.txt"
+             for folder in ("files", "first", "second")]
+    for path in paths:
+        path.parent.mkdir()
+    source, first, second = paths
+    source.write_text("original", encoding="utf-8")
+    try:
+        first.symlink_to(os.path.relpath(source, first.parent))
+        second.symlink_to(first)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"Symbolic links unavailable: {exc}")
+    return paths
+
+
+def run_append(tmp_path, *arguments):
+    return subprocess.run(
+        [sys.executable, os.path.abspath(PROGRAM), "-t", "foobar", *arguments],
+        cwd=tmp_path, capture_output=True, text=True, timeout=15,
+    )
+
+
+@pytest.mark.default
+def test_rename_link_chain(tmp_path, link_chain):
+    source, first, second = link_chain
+    result = run_append(tmp_path, second.relative_to(tmp_path))
+    assert result.returncode == 0, result.stderr
+
+    renamed = [path.with_name("foo foobar -- tag.txt") for path in link_chain]
+    assert all(not os.path.lexists(path) for path in link_chain)
+    assert renamed[0].read_text(encoding="utf-8") == "original"
+    assert os.readlink(renamed[1]) == os.path.relpath(renamed[0], first.parent)
+    assert os.path.isabs(os.readlink(renamed[2]))
+    assert renamed[2].resolve() == renamed[0].resolve()
+
+
+@pytest.mark.default
+def test_rename_stops_at_different_name(tmp_path, link_chain):
+    source, first, second = link_chain
+    other = source.rename(source.with_name("other.txt"))
+    first.unlink()
+    first.symlink_to(other)
+    result = run_append(tmp_path, second)
+    assert result.returncode == 0, result.stderr
+    assert second.with_name("foo foobar -- tag.txt").resolve() == other.resolve()
+    assert other.read_text(encoding="utf-8") == "original"
+
+
+@pytest.mark.default
+def test_dry_run_link_chain(tmp_path, link_chain):
+    result = run_append(tmp_path, "--dryrun", link_chain[-1])
+    assert result.returncode == 0, result.stderr
+    assert result.stderr.count("foo foobar -- tag.txt") == 3
+    assert all(path.read_text(encoding="utf-8") == "original" for path in link_chain)
+    assert all(len(list(path.parent.iterdir())) == 1 for path in link_chain)
+
+
+@pytest.mark.default
+@pytest.mark.parametrize("index", [0, 1, 2])
+def test_link_chain_collision(tmp_path, link_chain, index):
+    conflict = link_chain[index].with_name("foo foobar -- tag.txt")
+    if index == 1:
+        conflict.symlink_to("missing")
+    else:
+        conflict.write_text("existing", encoding="utf-8")
+    result = run_append(tmp_path, link_chain[-1])
+    assert result.returncode == 4, result.stderr
+    assert all(path.read_text(encoding="utf-8") == "original" for path in link_chain)
+    assert list(tmp_path.glob("*/foo foobar -- tag.txt")) == [conflict]
+    if index == 1:
+        assert os.readlink(conflict) == "missing"
+    else:
+        assert conflict.read_text(encoding="utf-8") == "existing"
+
+
+@pytest.mark.default
+def test_link_cycle(tmp_path, link_chain):
+    source, first, second = link_chain
+    source.unlink()
+    source.symlink_to(second)
+    result = run_append(tmp_path, second)
+    assert result.returncode == 4, result.stderr
+    assert all(path.is_symlink() for path in link_chain)
+    assert not list(tmp_path.glob("*/foo foobar -- tag.txt"))
+
+
+@pytest.mark.default
+@pytest.mark.parametrize("arguments", [("--separator", "/"), ("-t", "a/b")])
+def test_link_chain_rejects_directory_changes(tmp_path, link_chain, arguments):
+    # Dry runs must reject these names even if no filesystem operation fails.
+    result = run_append(tmp_path, "--dryrun", *arguments, link_chain[-1])
+    assert result.returncode == 4, result.stderr
+    assert all(path.read_text(encoding="utf-8") == "original" for path in link_chain)
+
+
+@pytest.mark.default
+@pytest.mark.parametrize("failure", ["symlink", "rename", "late_collision"])
+def test_link_chain_rollback(tmp_path, link_chain, monkeypatch, failure):
+    # The module parses command line options on import.
+    monkeypatch.setattr(sys, "argv", [PROGRAM])
+    rename_chain = runpy.run_path(PROGRAM)["handle_file_and_symlink_source_if_found"]
+    destination = link_chain[0].with_name("foo foobar -- tag.txt")
+    symlink = os.symlink
+    created = []
+
+    def create_link(target, path):
+        if failure == "symlink" and created:
+            raise OSError("Cannot create second link")
+        symlink(target, path)
+        created.append(path)
+        if failure == "late_collision" and len(created) == 2:
+            destination.write_text("existing", encoding="utf-8")
+
+    def fail_rename(source, target):
+        raise OSError("Cannot rename file")
+
+    monkeypatch.setattr(os, "symlink", create_link)
+    if failure == "rename":
+        monkeypatch.setattr(os, "rename", fail_rename)
+    assert rename_chain(str(link_chain[-1]), "foobar", False) == (1, False)
+    assert created and all(not os.path.lexists(path) for path in created)
+    assert all(path.read_text(encoding="utf-8") == "original" for path in link_chain)
+    if failure == "late_collision":
+        assert destination.read_text(encoding="utf-8") == "existing"
+    else:
+        assert not destination.exists()
