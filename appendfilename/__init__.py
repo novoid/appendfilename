@@ -41,8 +41,8 @@ a set of tags separated with \"" + FILENAME_TAG_SEPARATOR + "\".\n\
   2013-05-16T15.31.42 Error message" + DEFAULT_TEXT_SEPARATOR + "<NEW TEXT HERE>" \
     + FILENAME_TAG_SEPARATOR + "screenshot" + BETWEEN_TAG_SEPARATOR + "projectB.png\n\
 \n\
-When renaming a symbolic link whose source file has a matching file\n\
-name, the source file gets renamed as well.\n\
+Renaming a symbolic link also renames each target in the chain\n\
+as long as its file name matches.\n\
 \n\
 Example usages:\n\
   appendfilename --text=\"of projectA\" \"the presentation.pptx\"\n\
@@ -200,13 +200,7 @@ def is_broken_link(name):
     @param return: boolean
     """
 
-    if os.path.isfile(name) or os.path.isdir(name):
-        return False
-
-    try:
-        return not os.path.exists(os.readlink(name))
-    except FileNotFoundError:
-        return False
+    return os.path.islink(name) and not os.path.exists(name)
 
 
 def is_nonbroken_symlink_file(filename):
@@ -237,56 +231,79 @@ def get_link_source_file(filename):
 
 
 def handle_file_and_symlink_source_if_found(filename, text, dryrun):
-    """
-    Wraps handle_file() so that if the current filename is a symbolic link,
-    modify the source file and re-link its new name before handling the
-    current filename.
+    """Follow matching names one link at a time, preserving relative targets."""
+    if not (RENAME_SYMLINK_ORIGINALS_WHEN_RENAMING_SYMLINKS and is_nonbroken_symlink_file(filename)):
+        return handle_file(filename, text, dryrun)
 
-    @param filename: string containing one file name
-    @param text: string that shall be added to file name(s)
-    @param dryrun: boolean which defines if files should be changed (False) or not (True)
-    @param return: number of errors and optional new filename
-    """
+    plan = []
+    seen = set()
+    current = filename
+    try:
+        while True:
+            stat = os.lstat(current)
+            key = (stat.st_dev, stat.st_ino)
+            if key in seen:
+                logging.error('Circular symbolic link at "%s"', current)
+                return 1, False
+            seen.add(key)
 
-    num_errors = 0
+            errors, destination = _plan_file(current, text)
+            if errors:
+                return errors, False
+            if os.path.dirname(destination) != os.path.dirname(current):
+                logging.error('Cannot move "%s" to another directory while renaming a link chain', current)
+                return 1, False
+            if not os.path.islink(current):
+                plan.append((current, destination, None))
+                break
 
-    # if filename is a symbolic link and has same basename, tag the source file as well:
-    if RENAME_SYMLINK_ORIGINALS_WHEN_RENAMING_SYMLINKS and is_nonbroken_symlink_file(filename):
-        old_sourcefilename = get_link_source_file(filename)
+            target = get_link_source_file(current)
+            if os.path.basename(target) != os.path.basename(current):
+                plan.append((current, destination, target))
+                break
 
-        if os.path.basename(old_sourcefilename) == os.path.basename(filename):
+            new_target = os.path.join(os.path.dirname(target), os.path.basename(destination))
+            plan.append((current, destination, new_target))
+            # readlink returns a path relative to the link, not the working directory.
+            current = os.path.join(os.path.dirname(current), target)
 
-            new_errors, new_sourcefilename = handle_file(old_sourcefilename, text, dryrun)
-            num_errors += new_errors
+        if dryrun:
+            for old, new, _ in plan:
+                logging.info('Would rename "%s" to "%s"', old, new)
+            return 0, plan[0][1]
 
-            if old_sourcefilename != new_sourcefilename:
-                logging.info('Renaming the symlink-destination file of "' + filename + '" ("' +
-                             old_sourcefilename + '") as well …')
-                if options.dryrun:
-                    logging.debug('I would re-link the old sourcefilename "' + old_sourcefilename +
-                                  '" to the new one "' + new_sourcefilename + '"')
-                else:
-                    logging.debug('re-linking symlink "' + filename + '" from the old sourcefilename "' +
-                                  old_sourcefilename + '" to the new one "' + new_sourcefilename + '"')
-                    os.remove(filename)
-                    os.symlink(new_sourcefilename, filename)
-            else:
-                logging.debug('The old sourcefilename "' + old_sourcefilename + '" did not change. So therefore I don\'t re-link.')
-        else:
-            logging.debug('The file "' + os.path.basename(filename) + '" is a symlink to "' + old_sourcefilename +
-                          '" but they two do have different basenames. Therefore I ignore the original file.')
+        # Create the new links while every original name still works. A chain
+        # ending at a differently named target has no regular file to rename.
+        source, destination, target = plan[-1]
+        links = plan[:-1] if target is None else plan
+        created = []
+        try:
+            for _, new, new_target in reversed(links):
+                os.symlink(new_target, new)
+                created.append(new)
+            if target is None:
+                if os.path.lexists(destination):
+                    raise FileExistsError(destination)
+                os.rename(source, destination)
+        except OSError:
+            for new in reversed(created):
+                try:
+                    os.unlink(new)
+                except OSError as exc:
+                    logging.error('Could not clean up "%s": %s', new, exc)
+            raise
 
-    # after handling potential symlink originals, I now handle the file we were talking about in the first place:
-    return handle_file(filename, text, dryrun)
+        for old, _, _ in links:
+            os.unlink(old)
+    except OSError as exc:
+        logging.error('Could not rename symbolic link chain "%s": %s', filename, exc)
+        return 1, False
+
+    return 0, plan[0][1]
 
 
-def handle_file(filename, text, dryrun):
-    """
-    @param filename: one file name
-    @param text: string that shall be added to file name(s)
-    @param dryrun: boolean which defines if files should be changed (False) or not (True)
-    @param return: number of errors and optional new filename
-    """
+def _plan_file(filename, text):
+    """Compute a free destination without modifying the source."""
 
     assert(isinstance(filename, str))
     num_errors = 0
@@ -341,6 +358,17 @@ def handle_file(filename, text, dryrun):
         num_errors += 1
         return num_errors, False
     assert(isinstance(new_filename, str))
+    if os.path.lexists(new_filename):
+        logging.error('Skipping "%s": destination "%s" already exists', filename, new_filename)
+        return 1, False
+    return 0, new_filename
+
+
+def handle_file(filename, text, dryrun):
+    """Rename one file without following symbolic links."""
+    num_errors, new_filename = _plan_file(filename, text)
+    if num_errors:
+        return num_errors, False
 
     if dryrun:
         logging.info(" ")
@@ -437,15 +465,18 @@ def main():
     logging.debug("%s filenames found: [%s]" % (str(len(files)), '], ['.join(files)))
 
     logging.debug("iterate over files ...")
+    num_errors = 0
     for filename in files:
 
         if is_broken_link(filename):
             # skip broken links completely and write error message:
             logging.error('File "' + filename + '" is a broken symbolic link. Skipping this one …')
+            num_errors += 1
 
         else:
             # if filename is a symbolic link, tag the source file as well:
-            num_errors, new_filename = handle_file_and_symlink_source_if_found(filename, text, options.dryrun)
+            errors, _ = handle_file_and_symlink_source_if_found(filename, text, options.dryrun)
+            num_errors += errors
 
     if num_errors > 0:
         error_exit(4, str(num_errors) + ' error(s) occurred. Please check output above.')

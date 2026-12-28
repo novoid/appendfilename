@@ -115,8 +115,8 @@ found words can be completed via TAB.
       Update for the Boss  <NEW TEXT HERE>.pptx
       2013-05-16T15.31.42 Error message <NEW TEXT HERE> -- screenshot projectB.png
 
-    When renaming a symbolic link whose source file has a matching file
-    name, the source file gets renamed as well.
+    Renaming a symbolic link also renames each target in the chain
+    as long as its file name matches.
 
     Example usages:
       appendfilename --text="of projectA" "the presentation.pptx"
